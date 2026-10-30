@@ -42,6 +42,10 @@ export const api = {
     getSettings: () => request('GET', '/github/settings'),
     saveSettings: (s) => request('PUT', '/github/settings', s),
     test: () => request('POST', '/github/test'),
+    repos: () => request('GET', '/github/repos'),
+    disconnect: () => request('POST', '/github/oauth/disconnect'),
+    /** Full-page navigation: GitHub's consent screen, then back to the app (keeping `hash`). */
+    signIn: (hash = '') => window.location.assign(`/api/github/oauth/start${hash ? `?return=${encodeURIComponent(hash)}` : ''}`),
     branches: () => request('GET', '/github/branches'),
     commit: (body) => request('POST', '/github/commit', body),
     remote: (branch) => request('GET', `/github/remote${branch ? `?branch=${encodeURIComponent(branch)}` : ''}`),

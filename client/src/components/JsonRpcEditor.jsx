@@ -1,6 +1,7 @@
 import { useT } from '../i18n.jsx';
 import { cloneWithNewIds, moveItem, removeItem, replaceItem, uid } from '../util.js';
 import { FieldList, SchemaEditor } from './SchemaEditor.jsx';
+import { TextEditButton } from './TextEditor.jsx';
 import { Badge, Field, ItemActions, MasterDetail, Section } from './ui.jsx';
 
 const newMethod = () => ({
@@ -66,13 +67,22 @@ function Errors({ errors, onChange }) {
   );
 }
 
-function MethodDetail({ m, update, models, paramStructure }) {
+function MethodDetail({ m, update, models, paramStructure, methods }) {
   const t = useT();
   return (
     <div className="detail-form">
       <div className="endpoint-line">
         <span className={`rpc-kind ${m.notification ? 'notify' : ''}`}>{t(m.notification ? 'rpc.notify' : 'rpc.call')}</span>
         <input className="path-input mono" value={m.name} placeholder="namespace.method" onChange={(e) => update({ name: e.target.value })} />
+        <TextEditButton
+          protocolType="jsonrpc"
+          kind="method"
+          item={m}
+          name={m.name}
+          label={t('textEdit.short')}
+          context={{ models, otherNames: methods.filter((x) => x.id !== m.id).map((x) => x.name) }}
+          onApply={update}
+        />
       </div>
       <div className="grid-2">
         <Field label={t('common.summary')}>
@@ -143,7 +153,7 @@ export function JsonRpcEditor({ spec, setSpec }) {
         </>
       )}
     >
-      {(m, update) => <MethodDetail key={m.id} m={m} update={update} models={spec.models} paramStructure={spec.paramStructure || 'by-name'} />}
+      {(m, update) => <MethodDetail key={m.id} m={m} update={update} models={spec.models} paramStructure={spec.paramStructure || 'by-name'} methods={spec.methods} />}
     </MasterDetail>
   );
 }

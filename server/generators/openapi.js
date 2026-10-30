@@ -1,8 +1,10 @@
 import { modelsToSchemas, toJsonSchema } from './schema.js';
+import { HTTP_METHODS, normalizePath, pathTemplateParams } from '../../shared/http.js';
+
+export { HTTP_METHODS, normalizePath, pathTemplateParams };
 
 const REF = '#/components/schemas/';
 
-export const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
 
 const STATUS_TEXT = {
   200: 'OK',
@@ -29,13 +31,6 @@ export const SECURITY_SCHEMES = {
 };
 
 /** Accepts Express-style `:id` segments and returns OpenAPI-style `{id}`. */
-export function normalizePath(path) {
-  return String(path || '').trim().replace(/:([A-Za-z_][A-Za-z0-9_]*)/g, '{$1}');
-}
-
-export function pathTemplateParams(path) {
-  return [...normalizePath(path).matchAll(/\{([^}]+)\}/g)].map((m) => m[1]);
-}
 
 function pascal(word) {
   return word.replace(/(^|[^A-Za-z0-9])([A-Za-z0-9])/g, (_, __, c) => c.toUpperCase());

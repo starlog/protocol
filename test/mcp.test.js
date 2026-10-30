@@ -59,7 +59,7 @@ test('exposes every application function as a tool', async () => {
     'set_jsonrpc_param_structure', 'upsert_model', 'rename_model', 'delete_model', 'upsert_endpoint', 'delete_endpoint',
     'upsert_method', 'delete_method', 'upsert_channel', 'delete_channel', 'upsert_message', 'delete_message', 'infer_schema',
     'github_get_settings', 'github_update_settings', 'github_test_connection', 'github_list_branches', 'github_commit',
-    'github_list_remote', 'github_pull',
+    'github_list_remote', 'github_pull', 'github_list_repos',
   ]) {
     assert.ok(names.includes(expected), `missing tool ${expected}`);
   }

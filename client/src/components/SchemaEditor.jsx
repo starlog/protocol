@@ -1,12 +1,10 @@
 import { useState } from 'react';
+import { SCHEMA_FORMATS } from '../../../shared/schema.js';
 import { useT } from '../i18n.jsx';
 import { inferSchema, moveItem, newField, removeItem, replaceItem } from '../util.js';
+import { ModelInfoDialog } from './ModelInfo.jsx';
 
-const FORMATS = {
-  string: ['date-time', 'date', 'time', 'email', 'uri', 'uuid', 'hostname', 'ipv4', 'ipv6', 'byte', 'binary', 'password'],
-  integer: ['int32', 'int64'],
-  number: ['float', 'double'],
-};
+const FORMATS = SCHEMA_FORMATS;
 
 const keepMeta = ({ description, nullable, example } = {}) => ({
   ...(description && { description }),
@@ -19,6 +17,9 @@ export function TypeSelect({ node, onChange, models, className = '' }) {
   const current = node?.type === 'ref' ? `ref:${node.ref}` : node?.type || 'any';
   const modelNames = models.map((m) => m.name).filter(Boolean);
   const missing = node?.type === 'ref' && !modelNames.includes(node.ref);
+  const [info, setInfo] = useState(null);
+  // A model reference opens the model's details with Alt+click (Option+click on a Mac) or the ⓘ button.
+  const refName = node?.type === 'ref' && node.ref ? node.ref : null;
 
   const change = (v) => {
     const meta = keepMeta(node);
@@ -28,8 +29,19 @@ export function TypeSelect({ node, onChange, models, className = '' }) {
     else onChange({ ...meta, type: v });
   };
 
-  return (
-    <select className={`type-select type-${node?.type || 'any'} ${missing ? 'invalid' : ''} ${className}`} value={current} onChange={(e) => change(e.target.value)}>
+  const select = (
+    <select
+      className={`type-select type-${node?.type || 'any'} ${missing ? 'invalid' : ''} ${className}`}
+      value={current}
+      title={refName ? t('modelInfo.altClick') : undefined}
+      onMouseDown={(e) => {
+        if (refName && e.altKey) {
+          e.preventDefault();
+          setInfo(refName);
+        }
+      }}
+      onChange={(e) => change(e.target.value)}
+    >
       <optgroup label={t('schema.primitive')}>
         <option value="string">string</option>
         <option value="number">number</option>
@@ -56,6 +68,16 @@ export function TypeSelect({ node, onChange, models, className = '' }) {
         </optgroup>
       )}
     </select>
+  );
+  if (!refName) return select;
+  return (
+    <span className="type-cell">
+      {select}
+      <button className="icon-btn sm model-info-btn" title={t('modelInfo.open', { name: refName })} onClick={() => setInfo(refName)}>
+        ⓘ
+      </button>
+      {info && <ModelInfoDialog name={info} models={models} onClose={() => setInfo(null)} />}
+    </span>
   );
 }
 

@@ -1,8 +1,17 @@
+import assert from 'node:assert/strict';
+
+// Tests never call the Anthropic API; README tests pass their own writer.
+process.env.README_AI = 'off';
+import { createHash } from 'node:crypto';
+
+export const OAUTH_APP = { clientId: 'Iv1.test', clientSecret: 'oauth-secret' };
+
 /**
- * In-memory fake of the parts of the GitHub REST API the client uses.
+ * In-memory fake of the parts of the GitHub REST API the client uses, plus the OAuth endpoints of
+ * an OAuth app (OAUTH_APP). `expiringTokens` makes it behave like a GitHub App (refresh tokens).
  * Returns a fetch implementation plus the repo state for assertions.
  */
-export function fakeGitHub({ empty = false, branches = { main: 'c0' } } = {}) {
+export function fakeGitHub({ empty = false, branches = { main: 'c0' }, expiringTokens = false } = {}) {
   const state = {
     refs: empty ? {} : { ...branches },
     commits: empty ? {} : { c0: { sha: 'c0', tree: 't0', parents: [], message: 'init' } },
@@ -11,16 +20,33 @@ export function fakeGitHub({ empty = false, branches = { main: 'c0' } } = {}) {
     tagObjects: {},
     calls: [],
     seq: 0,
+    oauth: { codes: {}, refreshTokens: {}, revoked: [], lastToken: null },
   };
   const id = (p) => `${p}${++state.seq}`;
-  const json = (status, body) => new Response(body === undefined ? '' : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const json = (status, body) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
   const fetchImpl = async (url, init) => {
     const { pathname, searchParams } = new URL(url);
     const method = init.method;
     const body = init.body ? JSON.parse(init.body) : undefined;
     state.calls.push(`${method} ${pathname}`);
+
+    if (method === 'POST' && pathname === '/login/oauth/access_token') return json(200, issueToken(body));
+    if (method === 'DELETE' && pathname === `/applications/${OAUTH_APP.clientId}/grant`) {
+      const basic = `Basic ${Buffer.from(`${OAUTH_APP.clientId}:${OAUTH_APP.clientSecret}`).toString('base64')}`;
+      if (init.headers.Authorization !== basic) return json(401, { message: 'Requires authentication' });
+      state.oauth.revoked.push(body.access_token);
+      return json(204);
+    }
     if (!init.headers.Authorization?.startsWith('Bearer ')) return json(401, { message: 'Bad credentials' });
+    state.oauth.lastToken = init.headers.Authorization.slice('Bearer '.length);
+    if (method === 'GET' && pathname === '/user') return json(200, { login: 'octocat', name: 'The Octocat' });
+    if (method === 'GET' && pathname === '/user/repos') {
+      return json(200, [
+        { owner: { login: 'acme' }, name: 'specs', full_name: 'acme/specs', private: true, permissions: { push: true } },
+        { owner: { login: 'other' }, name: 'read-only', full_name: 'other/read-only', private: false, permissions: { push: false } },
+      ]);
+    }
 
     const m = pathname.match(/^\/repos\/([^/]+)\/([^/]+)(\/.*)?$/);
     if (!m || m[1] !== 'acme' || m[2] !== 'specs') return json(404, { message: 'Not Found' });
@@ -97,6 +123,32 @@ export function fakeGitHub({ empty = false, branches = { main: 'c0' } } = {}) {
     return json(500, { message: `fake: unhandled ${method} ${pathname}` });
   };
 
+  function issueToken(body) {
+    if (body.client_id !== OAUTH_APP.clientId || body.client_secret !== OAUTH_APP.clientSecret) return { error: 'incorrect_client_credentials' };
+    if (body.grant_type === 'refresh_token') {
+      if (!state.oauth.refreshTokens[body.refresh_token]) return { error: 'bad_refresh_token', error_description: 'The refresh token passed is incorrect or expired.' };
+      delete state.oauth.refreshTokens[body.refresh_token];
+    } else {
+      const grant = state.oauth.codes[body.code];
+      delete state.oauth.codes[body.code];
+      if (!grant || grant.redirectUri !== body.redirect_uri) return { error: 'bad_verification_code', error_description: 'The code passed is incorrect or expired.' };
+      if (createHash('sha256').update(body.code_verifier || '').digest('base64url') !== grant.challenge) return { error: 'invalid_grant', error_description: 'PKCE verification failed' };
+    }
+    const token = { access_token: id('gho_'), scope: 'repo', token_type: 'bearer' };
+    if (!expiringTokens) return token;
+    const refresh = id('ghr_');
+    state.oauth.refreshTokens[refresh] = true;
+    return { ...token, expires_in: 28800, refresh_token: refresh, refresh_token_expires_in: 15897600 };
+  }
+
+  /** What GitHub does when the user approves the app at `authorizeUrl`: returns the callback query. */
+  state.authorize = (authorizeUrl) => {
+    const q = new URL(authorizeUrl).searchParams;
+    assert(q.get('client_id') === OAUTH_APP.clientId && q.get('code_challenge_method') === 'S256', 'authorize URL');
+    const code = id('code');
+    state.oauth.codes[code] = { challenge: q.get('code_challenge'), redirectUri: q.get('redirect_uri') };
+    return { url: q.get('redirect_uri'), code, state: q.get('state') };
+  };
   /** Files at the head of a branch. */
   state.filesAt = (branch) => state.trees[state.commits[state.refs[branch]]?.tree] || {};
   /** Files in the commit an annotated tag points at. */

@@ -55,7 +55,7 @@ export function protocolsRouter(service) {
   });
 
   router.post('/:id/versions/:version/tag', async (req, res) => {
-    res.json(await service.github.pushVersion(req.params.id, req.params.version, { branch: req.body?.branch }));
+    res.json(await service.github.pushVersion(req.params.id, req.params.version, { branch: req.body?.branch, lang: req.body?.lang }));
   });
 
   // ?from=<version>&to=<version|current>

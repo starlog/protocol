@@ -4,6 +4,17 @@
   "description": "GUI designer for REST, JSON-RPC and WebSocket protocols with GitHub commit support",
   "private": true,
   "type": "module",
+  "exports": {
+    "./versioning": "./server/versioning.js",
+    "./store": "./server/store.js",
+    "./model": "./server/model.js",
+    "./schema": "./server/generators/schema.js",
+    "./openapi": "./server/generators/openapi.js",
+    "./generators": "./server/generators/index.js",
+    "./wire": "./shared/wire.js",
+    "./messages": "./shared/messages.js",
+    "./package.json": "./package.json"
+  },
   "scripts": {
     "dev": "concurrently -k -n server,client -c blue,green \"npm:dev:server\" \"npm:dev:client\"",
     "dev:server": "node --env-file-if-exists=.env --watch server/index.js",
@@ -14,6 +25,7 @@
     "mcp": "node server/mcp-stdio.js"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.3.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "diff": "^9.0.0",
     "express": "^5.3.0",

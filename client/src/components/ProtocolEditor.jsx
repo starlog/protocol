@@ -238,7 +238,7 @@ export function ProtocolEditor({ draft, onChange, dirty, saving, onSave, onRever
       >
         <div className="editor-main">
           {tab === 'items' && <ItemEditor spec={draft.spec} setSpec={setSpec} />}
-          {tab === 'models' && <ModelsEditor spec={draft.spec} setSpec={setSpec} />}
+          {tab === 'models' && <ModelsEditor spec={draft.spec} setSpec={setSpec} type={draft.type} />}
           {tab === 'settings' && <SettingsEditor type={draft.type} spec={draft.spec} setSpec={setSpec} />}
           {tab === 'packets' && <PacketsPanel spec={draft.spec} setSpec={setSpec} />}
           {tab === 'versions' && (

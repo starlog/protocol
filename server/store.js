@@ -132,17 +132,26 @@ export function createStore(db) {
         authorEmail: doc.authorEmail || '',
         apiUrl: doc.apiUrl || 'https://api.github.com',
         tagFormat: doc.tagFormat || '{name}/v{version}',
+        // Language of the generated repository README: the web UI's language at the last commit.
+        language: doc.language || '',
         token: doc.token || process.env.GITHUB_TOKEN || '',
-        tokenSource: doc.token ? 'settings' : process.env.GITHUB_TOKEN ? 'env' : null,
+        tokenSource: doc.token ? (doc.oauth ? 'oauth' : 'settings') : process.env.GITHUB_TOKEN ? 'env' : null,
+        // Sign-in session when the token came from "Sign in with GitHub": login, scopes, expiry, refresh token.
+        oauth: doc.token && doc.oauth ? doc.oauth : null,
+        oauthClientId: doc.oauthClientId || process.env.GITHUB_OAUTH_CLIENT_ID || '',
+        oauthClientSecret: doc.oauthClientSecret || process.env.GITHUB_OAUTH_CLIENT_SECRET || '',
+        oauthClientSource: doc.oauthClientSecret ? 'settings' : process.env.GITHUB_OAUTH_CLIENT_SECRET ? 'env' : null,
       };
     },
 
-    async saveGithubSettings(values) {
-      await settings.updateOne({ _id: 'github' }, { $set: values }, { upsert: true });
+    async saveGithubSettings(values, unset = []) {
+      const update = { $set: values };
+      if (unset.length) update.$unset = Object.fromEntries(unset.filter((k) => !(k in values)).map((k) => [k, '']));
+      await settings.updateOne({ _id: 'github' }, update, { upsert: true });
     },
 
     async clearGithubToken() {
-      await settings.updateOne({ _id: 'github' }, { $unset: { token: '' } });
+      await settings.updateOne({ _id: 'github' }, { $unset: { token: '', oauth: '' } });
     },
   };
 }

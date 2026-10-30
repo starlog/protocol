@@ -12,8 +12,8 @@ import { createService } from './service.js';
 
 const distDir = fileURLToPath(new URL('../dist', import.meta.url));
 
-export function createApp({ store, fetchImpl, serveClient = true }) {
-  const service = createService(store, { fetchImpl });
+export function createApp({ store, fetchImpl, readmeWriter, serveClient = true }) {
+  const service = createService(store, { fetchImpl, ...(readmeWriter !== undefined && { readmeWriter }) });
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '5mb' }));

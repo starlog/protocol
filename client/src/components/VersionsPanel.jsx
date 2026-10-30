@@ -4,6 +4,7 @@ import { useI18n, useT } from '../i18n.jsx';
 import { bumpVersion, formatDate, isSemver, notesFromChanges, tagName } from '../util.js';
 import { DiffSummary, DiffView } from './DiffView.jsx';
 import { highlight } from './PreviewPanel.jsx';
+import { ReadmeNote } from './Dialogs.jsx';
 import { Field, Modal } from './ui.jsx';
 
 /** Loads a diff whenever the pair changes. */
@@ -174,7 +175,7 @@ export function VersionsPanel({ protocol, versions, dirty, githubReady, onReleas
 }
 
 export function ReleaseDialog({ protocol, settings, githubReady, onClose, onReleased }) {
-  const t = useT();
+  const { t, lang } = useI18n();
   const [suggestion, setSuggestion] = useState(null);
   const [diff, setDiff] = useState(null);
   const [version, setVersion] = useState('');
@@ -201,7 +202,7 @@ export function ReleaseDialog({ protocol, settings, githubReady, onClose, onRele
     setBusy(true);
     setError(null);
     try {
-      const r = await api.versions.release(protocol._id, { version: version.trim(), notes, revision: protocol.revision, push: push && githubReady, branch });
+      const r = await api.versions.release(protocol._id, { version: version.trim(), notes, revision: protocol.revision, push: push && githubReady, branch, lang });
       setResult(r);
       onReleased(r);
     } catch (err) {
@@ -245,6 +246,7 @@ export function ReleaseDialog({ protocol, settings, githubReady, onClose, onRele
               {t('release.gitError', { error: result.gitError })}
             </div>
           )}
+          <ReadmeNote readme={v.git?.readme} />
         </div>
       </Modal>
     );

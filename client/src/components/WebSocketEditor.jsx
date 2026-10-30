@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useT } from '../i18n.jsx';
 import { cloneWithNewIds, moveItem, removeItem, replaceItem, uid } from '../util.js';
 import { SchemaEditor } from './SchemaEditor.jsx';
+import { TextEditButton } from './TextEditor.jsx';
 import { Field, ItemActions, MasterDetail, Section } from './ui.jsx';
 
 const newChannel = () => ({ id: uid(), address: '/channel', description: '', messages: [] });
@@ -12,7 +13,7 @@ const newMessage = (direction, existing) => {
   return { id: uid(), name, direction, summary: '', reply: '', payload: { type: 'object', properties: [] } };
 };
 
-function MessageCard({ msg, onChange, onRemove, onUp, onDown, onDuplicate, models, serverMessages }) {
+function MessageCard({ msg, onChange, onRemove, onUp, onDown, onDuplicate, models, serverMessages, siblings, otherNames }) {
   const t = useT();
   const [open, setOpen] = useState(true);
   const fromClient = msg.direction === 'client';
@@ -32,6 +33,7 @@ function MessageCard({ msg, onChange, onRemove, onUp, onDown, onDuplicate, model
         </div>
         <input className={`mono name-input ${msg.name ? '' : 'invalid'}`} value={msg.name} placeholder="messageName" onChange={(e) => onChange({ name: e.target.value })} />
         <input className="grow" value={msg.summary} placeholder={t('common.summary')} onChange={(e) => onChange({ summary: e.target.value })} />
+        <TextEditButton kind="message" protocolType="websocket" item={msg} name={msg.name} context={{ models, siblings, otherNames }} onApply={onChange} />
         <ItemActions onUp={onUp} onDown={onDown} onDuplicate={onDuplicate} onRemove={onRemove} />
       </div>
       {open && (
@@ -61,7 +63,7 @@ function MessageCard({ msg, onChange, onRemove, onUp, onDown, onDuplicate, model
   );
 }
 
-function ChannelDetail({ ch, update, models, allMessageNames }) {
+function ChannelDetail({ ch, update, models, allMessageNames, allMessages, channels }) {
   const t = useT();
   const messages = ch.messages;
   const setMessages = (next) => update({ messages: next });
@@ -72,6 +74,19 @@ function ChannelDetail({ ch, update, models, allMessageNames }) {
       <div className="endpoint-line">
         <span className="rpc-kind ws">WS</span>
         <input className="path-input mono" value={ch.address} placeholder="/rooms/{roomId}" onChange={(e) => update({ address: e.target.value })} />
+        <TextEditButton
+          protocolType="websocket"
+          kind="channel"
+          item={ch}
+          name={ch.address}
+          label={t('textEdit.short')}
+          context={{
+            models,
+            otherAddresses: channels.filter((c) => c.id !== ch.id).map((c) => c.address),
+            otherMessageNames: channels.filter((c) => c.id !== ch.id).flatMap((c) => c.messages.map((m) => m.name)),
+          }}
+          onApply={update}
+        />
       </div>
       <Field label={t('common.description')}>
         <textarea rows={2} value={ch.description} onChange={(e) => update({ description: e.target.value })} />
@@ -102,6 +117,8 @@ function ChannelDetail({ ch, update, models, allMessageNames }) {
               msg={m}
               models={models}
               serverMessages={serverMessages}
+              siblings={messages.filter((x) => x.id !== m.id)}
+              otherNames={allMessages.filter((x) => x.id !== m.id).map((x) => x.name)}
               onChange={(patch) => setMessages(replaceItem(messages, m.id, patch))}
               onRemove={() => setMessages(removeItem(messages, m.id))}
               onUp={i > 0 ? () => setMessages(moveItem(messages, m.id, -1)) : undefined}
@@ -118,7 +135,8 @@ function ChannelDetail({ ch, update, models, allMessageNames }) {
 
 export function WebSocketEditor({ spec, setSpec }) {
   const t = useT();
-  const allMessageNames = new Set(spec.channels.flatMap((c) => c.messages.map((m) => m.name)));
+  const allMessages = spec.channels.flatMap((c) => c.messages);
+  const allMessageNames = new Set(allMessages.map((m) => m.name));
   return (
     <MasterDetail
       items={spec.channels}
@@ -144,7 +162,7 @@ export function WebSocketEditor({ spec, setSpec }) {
         </>
       )}
     >
-      {(ch, update) => <ChannelDetail key={ch.id} ch={ch} update={update} models={spec.models} allMessageNames={allMessageNames} />}
+      {(ch, update) => <ChannelDetail key={ch.id} ch={ch} update={update} models={spec.models} allMessageNames={allMessageNames} allMessages={allMessages} channels={spec.channels} />}
     </MasterDetail>
   );
 }

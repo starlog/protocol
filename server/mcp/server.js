@@ -21,6 +21,7 @@ Versions: list_versions, get_version, diff_versions (between two versions or a v
 - Changes are saved immediately. Someone editing the same protocol in the web UI will be asked to reload.`;
 
 const protocolRef = z.string().describe('Protocol id or exact name');
+const readmeLanguage = z.enum(['ko', 'en']).optional().describe('Language of the repository README.md; defaults to the language last used in the web UI');
 const schemaArg = z
   .union([z.record(z.string(), z.any()), z.string()])
   .describe('JSON Schema, or a model name to reference');
@@ -577,7 +578,7 @@ export function createMcpServer(service, { version = '0.1.0' } = {}) {
     {
       title: 'Release version',
       description:
-        'Freeze the current saved design as an immutable semantic version. Pass version, or bump (patch / minor / major) relative to the latest release; with neither, the bump suggested by diff_versions is used. push_to_github commits the files and creates an annotated git tag (format from github settings, default "<protocol-folder>/v<version>"). Validation errors block the release.',
+        'Freeze the current saved design as an immutable semantic version. Pass version, or bump (patch / minor / major) relative to the latest release; with neither, the bump suggested by diff_versions is used. push_to_github commits the files, updates the repository README.md ("What\'s new") and creates an annotated git tag (format from github settings, default "<protocol-folder>/v<version>"). Validation errors block the release.',
       inputSchema: {
         protocol: protocolRef,
         version: z.string().optional().describe('e.g. 1.4.0 or 2.0.0-beta.1; must be greater than the latest release'),
@@ -585,10 +586,11 @@ export function createMcpServer(service, { version = '0.1.0' } = {}) {
         notes: z.string().optional().describe('Release notes; also used as the git tag message'),
         push_to_github: z.boolean().optional(),
         branch: z.string().optional(),
+        language: readmeLanguage,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
-    async ({ protocol, version, bump, notes, push_to_github = false, branch }) => {
+    async ({ protocol, version, bump, notes, push_to_github = false, branch, language }) => {
       const doc = await service.resolveProtocol(protocol);
       let target = version;
       if (!target) {
@@ -596,7 +598,7 @@ export function createMcpServer(service, { version = '0.1.0' } = {}) {
         target = bump && s.latest ? bumpVersion(s.latest, bump) : s.version;
         if (s.latest && !bump && !s.changes) throw new HttpError(400, `Nothing changed since ${s.latest}; pass an explicit version to release anyway`);
       }
-      const result = await service.releaseVersion(doc._id, { version: target, notes, push: push_to_github, branch });
+      const result = await service.releaseVersion(doc._id, { version: target, notes, push: push_to_github, branch, lang: language });
       return { released: versionView(result.version), ...(result.gitError && { gitError: `${result.gitError} — the version was saved; retry with tag_version` }) };
     },
   );
@@ -768,21 +770,33 @@ export function createMcpServer(service, { version = '0.1.0' } = {}) {
   const gh = service.github;
   const remote = { readOnlyHint: true, openWorldHint: true };
 
-  tool('github_get_settings', { title: 'Get GitHub settings', description: 'Repository settings used for commits. The token itself is never returned.', annotations: read }, () => gh.getSettings());
+  tool(
+    'github_get_settings',
+    {
+      title: 'Get GitHub settings',
+      description:
+        'Repository settings used for commits and how GitHub is connected: tokenSource "oauth" (signed in with GitHub in the web UI; oauth.login is the account), "settings" (pasted token) or "env" (GITHUB_TOKEN). Tokens and the OAuth client secret are never returned.',
+      annotations: read,
+    },
+    () => gh.getSettings(),
+  );
 
   tool(
     'github_update_settings',
     {
       title: 'Update GitHub settings',
       description:
-        'Configure the repository. Omitted fields are kept; an empty token keeps the stored one. Prefer setting GITHUB_TOKEN in the server environment over sending a token through this tool.',
+        'Configure the repository. Omitted fields are kept; an empty token keeps the stored one. The recommended way to connect is "Sign in with GitHub" (OAuth) in the web UI, which needs the OAuth app client ID and secret (or GITHUB_OAUTH_CLIENT_ID / GITHUB_OAUTH_CLIENT_SECRET in the server environment). Prefer the server environment over sending a token or secret through this tool. clearToken signs out (and revokes an OAuth sign-in).',
       inputSchema: {
         owner: z.string().optional(),
         repo: z.string().optional(),
         branch: z.string().optional(),
         basePath: z.string().optional().describe('Folder for protocol directories, e.g. protocols'),
         token: z.string().optional(),
-        clearToken: z.boolean().optional(),
+        clearToken: z.boolean().optional().describe('Sign out: forget the token and revoke an OAuth sign-in'),
+        oauthClientId: z.string().optional().describe('Client ID of the GitHub OAuth app used by "Sign in with GitHub"'),
+        oauthClientSecret: z.string().optional().describe('Client secret of that OAuth app; empty keeps the stored one'),
+        clearOAuthClient: z.boolean().optional(),
         authorName: z.string().optional(),
         authorEmail: z.string().optional(),
         apiUrl: z.string().optional().describe('GitHub Enterprise: https://host/api/v3'),
@@ -795,6 +809,8 @@ export function createMcpServer(service, { version = '0.1.0' } = {}) {
 
   tool('github_test_connection', { title: 'Test GitHub connection', description: 'Check that the repository is reachable and the token can push.', annotations: remote }, () => gh.test());
 
+  tool('github_list_repos', { title: 'List repositories', description: 'Repositories the connected GitHub account can push to (to pick owner/repo).', annotations: remote }, () => gh.repos());
+
   tool('github_list_branches', { title: 'List branches', description: 'Branches of the configured repository.', annotations: remote }, () => gh.branches());
 
   tool(
@@ -802,18 +818,19 @@ export function createMcpServer(service, { version = '0.1.0' } = {}) {
     {
       title: 'Commit protocols to GitHub',
       description:
-        'Commit one or more protocols in a single commit. Each is written to <basePath>/<protocol-name>/ as spec file + README.md + design.json. A missing branch is created from the default branch. Fails if any protocol has validation errors.',
+        'Commit one or more protocols in a single commit. Each is written to <basePath>/<protocol-name>/ as spec file + README.md + design.json. The repository README.md is created on an empty branch and gets a "What\'s new" entry on later commits (a README not written by Protocol Designer is left alone); with ANTHROPIC_API_KEY set on the server, Claude writes its summaries. A missing branch is created from the default branch. Fails if any protocol has validation errors.',
       inputSchema: {
         protocols: z.array(protocolRef).min(1),
         message: z.string().min(1),
         branch: z.string().optional().describe('Defaults to the configured branch'),
+        language: readmeLanguage,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
-    async ({ protocols, message, branch }) => {
+    async ({ protocols, message, branch, language }) => {
       const ids = [];
       for (const ref of protocols) ids.push((await service.resolveProtocol(ref))._id);
-      return gh.commit({ protocolIds: ids, message, branch });
+      return gh.commit({ protocolIds: ids, message, branch, lang: language });
     },
   );
 

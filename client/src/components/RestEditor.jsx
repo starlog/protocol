@@ -1,12 +1,12 @@
+import { CONTENT_TYPES, HTTP_METHODS, PARAM_LOCATIONS, STATUSES } from '../../../shared/http.js';
 import { useT } from '../i18n.jsx';
 import { cloneWithNewIds, moveItem, removeItem, replaceItem, uid } from '../util.js';
 import { FieldList, SchemaEditor } from './SchemaEditor.jsx';
+import { TextEditButton } from './TextEditor.jsx';
 import { Field, ItemActions, MasterDetail, MethodBadge, Section } from './ui.jsx';
 
-const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
-const LOCATIONS = ['query', 'path', 'header', 'cookie'];
-const STATUSES = ['200', '201', '202', '204', '301', '304', '400', '401', '403', '404', '409', '422', '429', '500', '503', 'default'];
-const CONTENT_TYPES = ['application/json', 'application/xml', 'text/plain', 'multipart/form-data', 'application/x-www-form-urlencoded', 'application/octet-stream'];
+const METHODS = HTTP_METHODS;
+const LOCATIONS = PARAM_LOCATIONS;
 
 const pathParams = (path) => [...String(path || '').replace(/:([A-Za-z_]\w*)/g, '{$1}').matchAll(/\{([^}]+)\}/g)].map((m) => m[1]);
 
@@ -83,7 +83,7 @@ function Responses({ responses, onChange, models }) {
   );
 }
 
-function EndpointDetail({ ep, update, models, authEnabled }) {
+function EndpointDetail({ ep, update, models, authEnabled, endpoints }) {
   const t = useT();
   const missing = pathParams(ep.path).filter((n) => !ep.parameters.some((p) => p.in === 'path' && p.name === n));
   const addMissing = () =>
@@ -98,6 +98,15 @@ function EndpointDetail({ ep, update, models, authEnabled }) {
           ))}
         </select>
         <input className="path-input mono" value={ep.path} placeholder="/resource/{id}" onChange={(e) => update({ path: e.target.value })} />
+        <TextEditButton
+          protocolType="rest"
+          kind="endpoint"
+          item={ep}
+          name={`${ep.method} ${ep.path}`}
+          label={t('textEdit.short')}
+          context={{ models, otherEndpoints: endpoints.filter((e) => e.id !== ep.id) }}
+          onApply={update}
+        />
       </div>
       <div className="grid-2">
         <Field label={t('common.summary')}>
@@ -211,7 +220,7 @@ export function RestEditor({ spec, setSpec }) {
         </>
       )}
     >
-      {(ep, update) => <EndpointDetail key={ep.id} ep={ep} update={update} models={spec.models} authEnabled={spec.auth?.type && spec.auth.type !== 'none'} />}
+      {(ep, update) => <EndpointDetail key={ep.id} ep={ep} update={update} models={spec.models} authEnabled={spec.auth?.type && spec.auth.type !== 'none'} endpoints={spec.endpoints} />}
     </MasterDetail>
   );
 }

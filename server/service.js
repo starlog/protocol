@@ -1,11 +1,22 @@
 // Application operations shared by the HTTP API and the MCP server.
-import { GitHubClient } from './github.js';
-import { generateFiles } from './generators/index.js';
+import { createHash, randomBytes } from 'node:crypto';
+import { GitHubClient, GitHubOAuth, webUrlFor } from './github.js';
+import { generateFiles, toDesignFile } from './generators/index.js';
+import { README_PATH, buildRepoReadme, changeFacts, changedItems, isGeneratedReadme, readmeEntries, whatsNewEntry } from './generators/repo-readme.js';
+import { createReadmeWriter } from './readme-writer.js';
 import { DESIGN_FORMAT, HttpError, emptySpec, sanitizeProtocolInput, slugify, templateSpec } from './model.js';
 import { validateProtocol } from './validator.js';
+import { MESSAGES } from '../shared/messages.js';
 import { assertSemver, bumpVersion, compareSemver, diffFiles, diffProtocols, formatTag, sortVersionsDesc, summarize } from './versioning.js';
 
-const EDITABLE_SETTINGS = ['owner', 'repo', 'branch', 'basePath', 'authorName', 'authorEmail', 'apiUrl', 'tagFormat'];
+const EDITABLE_SETTINGS = ['owner', 'repo', 'branch', 'basePath', 'authorName', 'authorEmail', 'apiUrl', 'tagFormat', 'oauthClientId'];
+
+/** How long a "Sign in with GitHub" attempt may take before its state is rejected. */
+const OAUTH_STATE_TTL = 10 * 60 * 1000;
+/** Expiring (GitHub App) tokens are refreshed this long before they run out. */
+const REFRESH_MARGIN = 60 * 1000;
+/** Language of the repository README when no web UI has told the server its language yet. */
+const DEFAULT_LANGUAGE = 'ko';
 
 /** Repository folder of a protocol; fixed after the first commit so renames don't move files. */
 const protocolDir = (p, settings) => p.github?.path || joinPath(settings.basePath, slugify(p.name));
@@ -29,17 +40,129 @@ export function parseDesign(design) {
   return sanitizeProtocolInput(design);
 }
 
+/** Settings as shown to the browser and MCP clients: no token, refresh token or client secret. */
 export function publicSettings(s) {
-  const { token, ...rest } = s;
-  return { ...rest, hasToken: !!token, tokenPreview: token ? `${token.slice(0, 4)}…${token.slice(-4)}` : '' };
+  const { token, oauth, oauthClientSecret, ...rest } = s;
+  return {
+    ...rest,
+    hasToken: !!token,
+    tokenPreview: token ? `${token.slice(0, 4)}…${token.slice(-4)}` : '',
+    oauth: oauth && { login: oauth.login, scopes: oauth.scopes || [], connectedAt: oauth.connectedAt || null, expiresAt: oauth.expiresAt || null },
+    hasOAuthClient: !!(s.oauthClientId && oauthClientSecret),
+    webUrl: webUrlFor(s.apiUrl),
+  };
 }
 
-export function createService(store, { fetchImpl } = {}) {
-  async function connection() {
+export function createService(store, { fetchImpl, readmeWriter = createReadmeWriter() } = {}) {
+  // Pending "Sign in with GitHub" attempts: state → { verifier, redirectUri, returnTo, expires }.
+  const oauthStates = new Map();
+
+  const oauthApp = (settings) => new GitHubOAuth({ clientId: settings.oauthClientId, clientSecret: settings.oauthClientSecret, apiUrl: settings.apiUrl, fetchImpl });
+
+  /** Settings with a usable token: an expiring sign-in token is refreshed first. */
+  async function authorizedSettings() {
     const settings = await store.getGithubSettings();
-    if (!settings.token) throw new HttpError(400, 'GitHub token is not configured. Open GitHub settings first.');
-    if (!settings.owner || !settings.repo) throw new HttpError(400, 'GitHub repository is not configured. Open GitHub settings first.');
-    return { settings, client: new GitHubClient({ token: settings.token, apiUrl: settings.apiUrl, fetchImpl }) };
+    const { oauth } = settings;
+    if (!oauth?.expiresAt || new Date(oauth.expiresAt).getTime() - Date.now() > REFRESH_MARGIN) return settings;
+    if (!oauth.refreshToken) throw new HttpError(401, 'The GitHub sign-in has expired. Sign in again in GitHub settings.');
+    let fresh;
+    try {
+      fresh = await oauthApp(settings).refresh(oauth.refreshToken);
+    } catch (err) {
+      throw new HttpError(401, `The GitHub sign-in has expired and could not be renewed (${err.message}). Sign in again in GitHub settings.`);
+    }
+    const { token, ...grant } = fresh;
+    const next = { ...oauth, ...grant, refreshToken: grant.refreshToken || oauth.refreshToken };
+    await store.saveGithubSettings({ token, oauth: next });
+    return { ...settings, token, oauth: next };
+  }
+
+  async function connection({ needRepo = true } = {}) {
+    const settings = await store.getGithubSettings();
+    if (!settings.token) throw new HttpError(400, 'GitHub is not connected. Sign in or add a token in GitHub settings first.');
+    if (needRepo && (!settings.owner || !settings.repo)) throw new HttpError(400, 'GitHub repository is not configured. Open GitHub settings first.');
+    const authorized = await authorizedSettings();
+    return { settings: authorized, client: new GitHubClient({ token: authorized.token, apiUrl: authorized.apiUrl, fetchImpl }) };
+  }
+
+  /**
+   * Language of the generated repository README: the web UI sends its current language, which is
+   * remembered so that commits from MCP clients use the same one.
+   */
+  async function readmeLanguage(lang) {
+    const settings = await store.getGithubSettings();
+    if (!MESSAGES[lang]) return settings.language || DEFAULT_LANGUAGE;
+    if (settings.language !== lang) await store.saveGithubSettings({ language: lang });
+    return lang;
+  }
+
+  /** README.md and designs on `branch`, or on the default branch a new branch will start from. */
+  async function repoSnapshot(client, settings, branch) {
+    const { owner, repo } = settings;
+    let ref = branch;
+    if (!(await client.getBranchHead(owner, repo, branch))) {
+      const info = await client.getRepo(owner, repo);
+      ref = info.default_branch && (await client.getBranchHead(owner, repo, info.default_branch)) ? info.default_branch : null;
+    }
+    if (!ref) return { readme: null, designs: new Map() };
+    const read = (path) =>
+      client.getFileText({ owner, repo, branch: ref, path }).catch((err) => {
+        if (err.status === 404) return null;
+        throw err;
+      });
+    const paths = await client.listDesignFiles({ owner, repo, branch: ref, basePath: settings.basePath });
+    const [readme, ...texts] = await Promise.all([read(README_PATH), ...paths.map(read)]);
+    const designs = new Map();
+    paths.forEach((path, i) => {
+      try {
+        designs.set(path.replace(/\/?design\.json$/, ''), JSON.parse(texts[i]));
+      } catch {
+        /* not a readable design: left out of the overview */
+      }
+    });
+    return { readme, designs };
+  }
+
+  async function latestTag(protocolId) {
+    if (!protocolId || !(await store.exists(protocolId))) return null;
+    return sortVersionsDesc(await store.listVersions(protocolId)).find((v) => v.git?.tag)?.git.tag || null;
+  }
+
+  /**
+   * The repository README.md for a commit that writes `items` ([{ dir, design, tag? }]): created on an
+   * empty branch, updated with a "What's new" entry when Protocol Designer wrote the current one, and
+   * left alone when the README is someone else's or no design changed.
+   * Returns { status, file?, lang, ai: 'claude' | 'off' | 'failed', aiError? }.
+   */
+  async function repoReadme({ client, settings, branch, lang, message, items }) {
+    const snapshot = await repoSnapshot(client, settings, branch);
+    if (snapshot.readme !== null && !isGeneratedReadme(snapshot.readme)) return { status: 'kept', reason: 'not generated by Protocol Designer', lang };
+    const withPrevious = items.map((i) => ({ ...i, previous: snapshot.designs.get(i.dir) || null }));
+    const changed = changedItems(withPrevious);
+    if (snapshot.readme !== null && !changed.length) return { status: 'unchanged', lang };
+
+    const designs = new Map(snapshot.designs);
+    for (const i of items) designs.set(i.dir, i.design);
+    const protocols = await Promise.all(
+      [...designs].map(async ([dir, design]) => ({ dir, design, latestTag: items.find((i) => i.dir === dir)?.tag || (await latestTag(design.id)) })),
+    );
+
+    let prose = null;
+    let ai = readmeWriter ? 'claude' : 'off';
+    let aiError;
+    if (readmeWriter) {
+      try {
+        prose = await readmeWriter({ lang, repo: `${settings.owner}/${settings.repo}`, protocols, commit: changed.length ? { message, changes: changeFacts(withPrevious) } : null });
+      } catch (err) {
+        // The README is still written, just without the prose.
+        ai = 'failed';
+        aiError = err.message;
+      }
+    }
+    const entry = whatsNewEntry(lang, { message, items: withPrevious, summary: prose?.whatsNew });
+    const entries = [entry, ...readmeEntries(snapshot.readme)].filter(Boolean);
+    const content = buildRepoReadme(lang, { repo: settings.repo, branch, tagFormat: settings.tagFormat, protocols, entries, prose });
+    return { status: snapshot.readme === null ? 'created' : 'updated', file: { path: README_PATH, content }, lang, ai, ...(aiError && { aiError }) };
   }
 
   const service = {
@@ -137,7 +260,7 @@ export function createService(store, { fetchImpl } = {}) {
      * Freezes the saved protocol as `version`. With push=true the files are committed
      * to the branch and tagged; a GitHub failure keeps the local version (tag it later).
      */
-    async releaseVersion(protocolId, { version, notes = '', revision, push = false, branch } = {}) {
+    async releaseVersion(protocolId, { version, notes = '', revision, push = false, branch, lang } = {}) {
       assertSemver(version);
       const current = await store.getProtocol(protocolId);
       if (revision !== undefined && revision !== null && Number(revision) !== current.revision) {
@@ -169,7 +292,7 @@ export function createService(store, { fetchImpl } = {}) {
 
       if (!push) return { version: snapshot };
       try {
-        const git = await service.github.pushVersion(protocolId, version, { branch, moveBranch: true });
+        const git = await service.github.pushVersion(protocolId, version, { branch, moveBranch: true, lang });
         return { version: { ...snapshot, git } };
       } catch (err) {
         return { version: snapshot, gitError: err.message };
@@ -217,11 +340,83 @@ export function createService(store, { fetchImpl } = {}) {
         if (values.basePath !== undefined) values.basePath = joinPath(values.basePath);
         if (values.tagFormat === '') values.tagFormat = '{name}/v{version}';
         if (values.tagFormat !== undefined && !values.tagFormat.includes('{version}')) throw new HttpError(400, 'Tag format must contain {version}');
-        // An empty token means "keep the stored token".
-        if (typeof body.token === 'string' && body.token.trim()) values.token = body.token.trim();
-        await store.saveGithubSettings(values);
-        if (body.clearToken) await store.clearGithubToken();
+        // An empty token or secret means "keep the stored one". A pasted token replaces a sign-in.
+        const unset = [];
+        if (typeof body.token === 'string' && body.token.trim()) {
+          values.token = body.token.trim();
+          unset.push('oauth');
+        }
+        if (typeof body.oauthClientSecret === 'string' && body.oauthClientSecret.trim()) values.oauthClientSecret = body.oauthClientSecret.trim();
+        if (body.clearOAuthClient) unset.push('oauthClientId', 'oauthClientSecret');
+        await store.saveGithubSettings(values, unset);
+        if (body.clearToken) return service.github.disconnect();
         return publicSettings(await store.getGithubSettings());
+      },
+
+      /**
+       * First step of "Sign in with GitHub" (OAuth 2.0 authorization code + PKCE): returns the GitHub URL
+       * to send the browser to. `redirectUri` must be the callback registered in the OAuth app.
+       */
+      async oauthStart({ redirectUri, returnTo = '' }) {
+        const settings = await store.getGithubSettings();
+        const app = oauthApp(settings);
+        const now = Date.now();
+        for (const [key, pending] of oauthStates) if (pending.expires < now) oauthStates.delete(key);
+        const state = randomBytes(16).toString('base64url');
+        const verifier = randomBytes(32).toString('base64url');
+        oauthStates.set(state, { verifier, redirectUri, returnTo, expires: now + OAUTH_STATE_TTL });
+        const codeChallenge = createHash('sha256').update(verifier).digest('base64url');
+        return { url: app.authorizeUrl({ redirectUri, state, codeChallenge }), state };
+      },
+
+      /**
+       * GitHub redirected back with `code` and `state`: exchanges the code for a token and stores it.
+       * Never throws; returns { ok, login | error, returnTo } so the browser can always be sent back.
+       */
+      async oauthCallback({ code, state, error, error_description: errorDescription } = {}) {
+        const pending = typeof state === 'string' ? oauthStates.get(state) : undefined;
+        if (pending) oauthStates.delete(state);
+        if (!pending || pending.expires < Date.now()) return { ok: false, error: 'The sign-in link expired or was not started here. Try again.' };
+        const { returnTo } = pending;
+        if (error) return { ok: false, error: errorDescription || error, returnTo };
+        if (!code) return { ok: false, error: 'GitHub did not return an authorization code', returnTo };
+        try {
+          const settings = await store.getGithubSettings();
+          const grant = await oauthApp(settings).exchangeCode({ code, redirectUri: pending.redirectUri, codeVerifier: pending.verifier });
+          const user = await new GitHubClient({ token: grant.token, apiUrl: settings.apiUrl, fetchImpl }).getUser();
+          const { token, ...session } = grant;
+          await store.saveGithubSettings({
+            token,
+            oauth: { ...session, login: user.login, connectedAt: new Date() },
+            // A fresh setup points at the user's own account until a repository is chosen.
+            ...(!settings.owner && { owner: user.login }),
+          });
+          return { ok: true, login: user.login, returnTo };
+        } catch (err) {
+          return { ok: false, error: err.message, returnTo };
+        }
+      },
+
+      /** Forgets the token; a sign-in is also revoked on GitHub (best effort). */
+      async disconnect() {
+        const settings = await store.getGithubSettings();
+        let revoked = false;
+        if (settings.oauth && settings.oauthClientSecret) {
+          try {
+            await oauthApp(settings).revoke(settings.token);
+            revoked = true;
+          } catch {
+            /* the token is forgotten locally either way */
+          }
+        }
+        await store.clearGithubToken();
+        return { ...publicSettings(await store.getGithubSettings()), ...(settings.oauth && { revoked }) };
+      },
+
+      /** Repositories the connected account can push to (for picking one in the settings). */
+      async repos() {
+        const { client } = await connection({ needRepo: false });
+        return client.listRepos();
       },
 
       async test() {
@@ -241,7 +436,7 @@ export function createService(store, { fetchImpl } = {}) {
         return client.listBranches(settings.owner, settings.repo);
       },
 
-      async commit({ protocolIds, message, branch: branchOverride } = {}) {
+      async commit({ protocolIds, message, branch: branchOverride, lang } = {}) {
         if (!Array.isArray(protocolIds) || !protocolIds.length) throw new HttpError(400, 'Select at least one protocol to commit');
         if (!message?.trim()) throw new HttpError(400, 'Commit message is required');
 
@@ -264,8 +459,20 @@ export function createService(store, { fetchImpl } = {}) {
         }
         if (blocked.length) throw new HttpError(422, 'Fix validation errors before committing', { blocked });
 
+        const readme = await repoReadme({
+          client,
+          settings,
+          branch,
+          lang: await readmeLanguage(lang),
+          message: message.trim(),
+          items: protocols.map((p) => ({ dir: dirById.get(p._id), design: toDesignFile(p) })),
+        });
+        // README first: in an empty repository the first file becomes the initial commit.
+        if (readme.file) files.unshift(readme.file);
+
         const author = settings.authorName && settings.authorEmail ? { name: settings.authorName, email: settings.authorEmail } : undefined;
-        const result = await client.commitFiles({ owner: settings.owner, repo: settings.repo, branch, files, message: message.trim(), author });
+        const { file, ...readmeInfo } = readme;
+        const result = { ...(await client.commitFiles({ owner: settings.owner, repo: settings.repo, branch, files, message: message.trim(), author })), readme: readmeInfo };
 
         const committedAt = new Date();
         await Promise.all(
@@ -287,7 +494,7 @@ export function createService(store, { fetchImpl } = {}) {
        * Commits a version's files and tags the commit. moveBranch=false builds the commit on
        * top of the branch without moving it, so tagging an old version never rewinds the branch.
        */
-      async pushVersion(protocolId, version, { branch: branchOverride, moveBranch = false } = {}) {
+      async pushVersion(protocolId, version, { branch: branchOverride, moveBranch = false, lang } = {}) {
         const v = await store.getVersion(protocolId, version);
         if (v.git?.tag) throw new HttpError(409, `Version ${version} is already tagged as ${v.git.tag}`);
         const { settings, client } = await connection();
@@ -296,9 +503,17 @@ export function createService(store, { fetchImpl } = {}) {
         const dir = protocolDir(protocol, settings);
         const files = generateFiles(snapshotProtocol(v)).map((f) => ({ path: `${dir}/${f.name}`, content: f.content }));
         const author = settings.authorName && settings.authorEmail ? { name: settings.authorName, email: settings.authorEmail } : undefined;
+        const tagName = formatTag(settings.tagFormat, dir.split('/').pop(), version);
+
+        // A release that moves the branch also updates the repository README; tagging an old version
+        // builds a side commit and keeps the README the branch has.
+        let readme = null;
+        if (moveBranch) {
+          readme = await repoReadme({ client, settings, branch, lang: await readmeLanguage(lang), message: releaseMessage(v), items: [{ dir, design: toDesignFile(snapshotProtocol(v)), tag: tagName }] });
+          if (readme.file) files.unshift(readme.file);
+        }
 
         const commit = await client.commitFiles({ owner: settings.owner, repo: settings.repo, branch, files, message: releaseMessage(v), author, updateRef: moveBranch });
-        const tagName = formatTag(settings.tagFormat, dir.split('/').pop(), version);
         await client.createTag({ owner: settings.owner, repo: settings.repo, tag: tagName, message: releaseMessage(v), sha: commit.sha, tagger: author });
 
         const git = {
@@ -320,6 +535,10 @@ export function createService(store, { fetchImpl } = {}) {
             lastCommitAt: git.pushedAt,
             committedRevision: v.sourceRevision,
           });
+        }
+        if (readme) {
+          const { file, ...readmeInfo } = readme;
+          return { ...git, readme: readmeInfo };
         }
         return git;
       },

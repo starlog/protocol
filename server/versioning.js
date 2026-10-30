@@ -319,6 +319,45 @@ export function modelUsage(type, spec = {}) {
   return usage;
 }
 
+/**
+ * Models every operation references (transitively), split into the slots clients send (input)
+ * and receive (output). Keys match diffProtocols locations: REST `METHOD /path`, JSON-RPC method
+ * name, WebSocket `channel › message`. Same slots as modelUsage.
+ */
+export function operationModelRefs(type, spec = {}) {
+  const models = new Map((spec.models || []).map((m) => [m.name, m]));
+  const collect = (node, into) =>
+    walkSchema(node, (n) => {
+      if (n.type !== 'ref' || !models.has(n.ref) || into.has(n.ref)) return;
+      into.add(n.ref);
+      collect(models.get(n.ref).schema, into);
+    });
+  const op = (key, kind, inputs, outputs, extra = {}) => {
+    const input = new Set();
+    const output = new Set();
+    for (const node of inputs) collect(node, input);
+    for (const node of outputs) collect(node, output);
+    return { key, kind, ...extra, input: [...input].sort(), output: [...output].sort() };
+  };
+  if (type === 'rest') {
+    return (spec.endpoints || []).map((e) =>
+      op(`${e.method} ${normalizePath(e.path)}`, 'endpoint', [...(e.parameters || []).map((p) => p.schema), e.requestBody?.schema], (e.responses || []).map((r) => r.schema)),
+    );
+  }
+  if (type === 'jsonrpc') {
+    return (spec.methods || []).map((m) => op(m.name, 'method', (m.params || []).map((p) => p.schema), m.result && !m.notification ? [m.result.schema] : []));
+  }
+  if (type === 'websocket') {
+    return (spec.channels || []).flatMap((c) =>
+      (c.messages || []).map((m) => {
+        const client = m.direction === 'client';
+        return op(`${c.address} › ${m.name}`, 'message', client ? [m.payload] : [], client ? [] : [m.payload], { direction: m.direction });
+      }),
+    );
+  }
+  return [];
+}
+
 const mergeUsage = (x, y) => {
   const out = new Map(x);
   for (const [k, v] of y) out.set(k, new Set([...(out.get(k) || []), ...v]));

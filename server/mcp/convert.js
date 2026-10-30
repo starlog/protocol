@@ -1,87 +1,9 @@
 // Translates between the editor's schema nodes and plain JSON Schema, so MCP
 // clients can read and write payload schemas in a format they already know.
+import { REF_BASE, fromNode, preserveIds, toNode } from '../../shared/schema.js';
 import { newId } from '../model.js';
-import { toJsonSchema } from '../generators/schema.js';
 
-export const REF_BASE = '#/components/schemas/';
-
-const PRIMITIVES = ['string', 'number', 'integer', 'boolean', 'object', 'array'];
-
-const refName = (ref) => String(ref).replace(/^#\/(components\/schemas|definitions|\$defs)\//, '');
-const exampleText = (v) => (typeof v === 'string' ? v : JSON.stringify(v));
-
-/** True when the value already uses the editor's node format. */
-function isNode(s) {
-  return Array.isArray(s.properties) || s.type === 'ref' || s.type === 'any' || typeof s.ref === 'string';
-}
-
-/** Gives every object property of a native node an id. */
-function withIds(node) {
-  if (!node || typeof node !== 'object') return node;
-  const out = { ...node };
-  if (Array.isArray(out.properties)) {
-    out.properties = out.properties.map((p) => ({ id: p.id || newId(), name: p.name, required: !!p.required, schema: withIds(p.schema || { type: 'string' }) }));
-  }
-  if (out.items) out.items = withIds(out.items);
-  return out;
-}
-
-function meta(node, s) {
-  if (s.description) node.description = s.description;
-  const example = Array.isArray(s.examples) && s.examples.length ? s.examples[0] : s.example;
-  if (example !== undefined) node.example = exampleText(example);
-  return node;
-}
-
-function fromJsonSchema(s) {
-  if (s === true || !s || typeof s !== 'object') return { type: 'any' };
-
-  if (s.$ref) return meta({ type: 'ref', ref: refName(s.$ref) }, s);
-
-  // `anyOf: [X, {type: null}]` is how nullable references are written.
-  const union = s.anyOf || s.oneOf;
-  if (Array.isArray(union)) {
-    const nonNull = union.filter((u) => u?.type !== 'null');
-    if (nonNull.length === 1 && nonNull.length < union.length) {
-      return meta({ ...fromJsonSchema(nonNull[0]), nullable: true }, s);
-    }
-    return meta({ type: 'any' }, s);
-  }
-
-  let type = s.type;
-  let nullable = !!s.nullable;
-  if (Array.isArray(type)) {
-    nullable = nullable || type.includes('null');
-    type = type.find((t) => t !== 'null');
-  }
-  if (!type) type = s.properties ? 'object' : s.items ? 'array' : undefined;
-  if (!PRIMITIVES.includes(type)) return meta({ type: 'any', ...(nullable && { nullable }) }, s);
-
-  const node = { type };
-  if (nullable) node.nullable = true;
-  if (type === 'object') {
-    const required = new Set(s.required || []);
-    node.properties = Object.entries(s.properties || {}).map(([name, schema]) => ({ id: newId(), name, required: required.has(name), schema: fromJsonSchema(schema) }));
-  } else if (type === 'array') {
-    node.items = fromJsonSchema(s.items);
-  } else {
-    if (s.format) node.format = s.format;
-    if (Array.isArray(s.enum) && s.enum.length) node.enum = s.enum.filter((v) => v !== null).map(String);
-  }
-  return meta(node, s);
-}
-
-/** Accepts JSON Schema (or the editor's own node format) and returns an editor node. */
-export function toNode(schema) {
-  if (schema === null || schema === undefined) return schema ?? null;
-  if (typeof schema === 'string') return { type: 'ref', ref: refName(schema) };
-  return isNode(schema) ? withIds(schema) : fromJsonSchema(schema);
-}
-
-/** Editor node → JSON Schema, with `$ref: "#/components/schemas/<Model>"`. */
-export function fromNode(node) {
-  return node ? toJsonSchema(node, REF_BASE) : null;
-}
+export { REF_BASE, fromNode, preserveIds, toNode };
 
 /**
  * Applies `fn` to every schema slot of a spec (models, params, bodies, results, payloads)
@@ -193,37 +115,4 @@ export function countRefs(value, name) {
     return self + Object.values(value).reduce((n, v) => n + countRefs(v, name), 0);
   }
   return 0;
-}
-
-/** Natural key of a list item, used to recognise the same item across edits. */
-function itemKey(item) {
-  if (!item || typeof item !== 'object') return undefined;
-  if (item.method && item.path !== undefined) return `${item.method} ${item.path}`;
-  if (item.address !== undefined) return `address:${item.address}`;
-  if (item.name !== undefined) return item.in ? `${item.in}:${item.name}` : `name:${item.name}`;
-  if (item.status !== undefined) return `status:${item.status}`;
-  if (item.code !== undefined) return `code:${item.code}`;
-  if (item.url !== undefined) return `url:${item.url}`;
-  return undefined;
-}
-
-/**
- * Copies editor ids from `before` onto matching items of `after`, so re-sending a schema
- * or list through MCP doesn't churn ids (which would show up as noise in design.json diffs).
- */
-export function preserveIds(before, after) {
-  if (Array.isArray(after)) {
-    if (!Array.isArray(before)) return after;
-    const old = new Map(before.filter((b) => b?.id).map((b) => [itemKey(b), b]));
-    return after.map((item) => {
-      const match = old.get(itemKey(item));
-      return match && item && typeof item === 'object' ? { ...preserveIds(match, item), id: match.id } : item;
-    });
-  }
-  if (after && typeof after === 'object' && before && typeof before === 'object' && !Array.isArray(before)) {
-    const out = {};
-    for (const [k, v] of Object.entries(after)) out[k] = preserveIds(before[k], v);
-    return out;
-  }
-  return after;
 }

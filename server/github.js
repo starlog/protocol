@@ -10,6 +10,93 @@ export class GitHubError extends Error {
 
 const encPath = (path) => path.split('/').map(encodeURIComponent).join('/');
 
+/** Scope requested at sign-in: read and write access to repositories, including private ones. */
+export const OAUTH_SCOPE = 'repo';
+
+/** Web host of a GitHub API URL: github.com for api.github.com, https://host for GitHub Enterprise (https://host/api/v3). */
+export function webUrlFor(apiUrl = 'https://api.github.com') {
+  const url = apiUrl.replace(/\/+$/, '');
+  return url === 'https://api.github.com' ? 'https://github.com' : url.replace(/\/api\/v3$/, '');
+}
+
+const expiresAt = (seconds) => (seconds ? new Date(Date.now() + Number(seconds) * 1000) : null);
+
+/**
+ * OAuth 2.0 authorization code flow with PKCE, for a GitHub OAuth App or a GitHub App.
+ * GitHub Apps issue expiring tokens with a refresh token; OAuth App tokens don't expire.
+ */
+export class GitHubOAuth {
+  constructor({ clientId, clientSecret, apiUrl = 'https://api.github.com', fetchImpl = globalThis.fetch }) {
+    if (!clientId || !clientSecret) throw new GitHubError(400, 'GitHub OAuth app is not configured (client ID and client secret)');
+    this.clientId = clientId;
+    this.clientSecret = clientSecret;
+    this.apiUrl = apiUrl.replace(/\/+$/, '');
+    this.webUrl = webUrlFor(apiUrl);
+    this.fetch = fetchImpl;
+  }
+
+  authorizeUrl({ redirectUri, state, codeChallenge, scope = OAUTH_SCOPE }) {
+    const query = new URLSearchParams({
+      client_id: this.clientId,
+      redirect_uri: redirectUri,
+      scope,
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256',
+      allow_signup: 'false',
+    });
+    return `${this.webUrl}/login/oauth/authorize?${query}`;
+  }
+
+  async requestToken(params) {
+    const res = await this.fetch(`${this.webUrl}/login/oauth/access_token`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': 'protocol-designer' },
+      body: JSON.stringify({ client_id: this.clientId, client_secret: this.clientSecret, ...params }),
+    });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      /* not JSON: reported below */
+    }
+    // GitHub reports OAuth errors (bad code, wrong secret, …) with status 200 and an "error" field.
+    if (!res.ok || data.error || !data.access_token) {
+      throw new GitHubError(res.ok ? 401 : res.status, `GitHub sign-in failed: ${data.error_description || data.error || res.statusText}`);
+    }
+    return {
+      token: data.access_token,
+      scopes: data.scope ? data.scope.split(/[ ,]+/).filter(Boolean) : [],
+      refreshToken: data.refresh_token || null,
+      expiresAt: expiresAt(data.expires_in),
+      refreshTokenExpiresAt: expiresAt(data.refresh_token_expires_in),
+    };
+  }
+
+  exchangeCode({ code, redirectUri, codeVerifier }) {
+    return this.requestToken({ code, redirect_uri: redirectUri, code_verifier: codeVerifier });
+  }
+
+  refresh(refreshToken) {
+    return this.requestToken({ grant_type: 'refresh_token', refresh_token: refreshToken });
+  }
+
+  /** Revokes the app's grant for this token, so it disappears from the user's authorized apps. */
+  async revoke(token) {
+    const res = await this.fetch(`${this.apiUrl}/applications/${encodeURIComponent(this.clientId)}/grant`, {
+      method: 'DELETE',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: `Basic ${Buffer.from(`${this.clientId}:${this.clientSecret}`).toString('base64')}`,
+        'Content-Type': 'application/json',
+        'User-Agent': 'protocol-designer',
+      },
+      body: JSON.stringify({ access_token: token }),
+    });
+    if (!res.ok && res.status !== 404) throw new GitHubError(res.status, `GitHub could not revoke the sign-in (${res.status})`);
+  }
+}
+
 export class GitHubClient {
   constructor({ token, apiUrl = 'https://api.github.com', fetchImpl = globalThis.fetch }) {
     if (!token) throw new GitHubError(400, 'GitHub token is not configured');
@@ -43,6 +130,16 @@ export class GitHubClient {
 
   repo(owner, repo) {
     return `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  }
+
+  getUser() {
+    return this.request('GET', '/user');
+  }
+
+  /** Repositories the signed-in user can push to, most recently updated first. */
+  async listRepos() {
+    const repos = await this.request('GET', '/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member');
+    return repos.filter((r) => r.permissions?.push !== false).map((r) => ({ owner: r.owner.login, repo: r.name, fullName: r.full_name, private: r.private }));
   }
 
   getRepo(owner, repo) {
